@@ -7,7 +7,7 @@ import { buildEmail } from "@/lib/booking-email-template";
 import { bookingVisitorId } from "@/lib/booking-visitor";
 import { bookingInformation, type BookingInformation } from "@/lib/booking-information";
 
-function initAdmin() {
+export function notificationDatabase() {
   if (!getApps().length) {
     initializeApp({
       credential: applicationDefault(),
@@ -27,7 +27,7 @@ export function bookingMailId(payload: BookingLeadPayload, recipient: string, in
 
 export async function queueBusinessNotification(
   payload: BookingLeadPayload,
-  db: Firestore = initAdmin(),
+  db: Firestore = notificationDatabase(),
   recipients = (process.env.BOOKING_NOTIFY_EMAILS || "peter@ironcladtexas.com").split(","),
 ): Promise<{ sent: boolean; deduplicated: boolean }> {
   const uniqueRecipients = [...new Set(recipients.map((value) => value.trim().toLowerCase()).filter(Boolean))];

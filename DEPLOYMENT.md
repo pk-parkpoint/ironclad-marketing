@@ -43,6 +43,16 @@ For CI / automated deploys, use Cloud Build from this repo root:
 gcloud builds submit --config=cloudbuild.yaml --project=conduit-external-dev .
 ```
 
+## Website form authentication
+
+The booking wizard and contact route use the same server-only credential.
+When rotating it, save the value through Conduit web form settings. Read the pinned
+`credentials.form_secret.secret_name` reference from the Ironclad channel record.
+Set `FORM_SECRET_REF` to that name and numeric version, replacing `/versions/`
+with `:`, for the first local wrapper run after rotation. The runtime identity
+must be able to read this specific secret. Later deployments reuse the Cloud Run
+binding. Keep the value out of dotenv files, build inputs, command lines and logs.
+
 ## Post-Deploy Verification
 
 ```bash

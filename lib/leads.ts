@@ -148,7 +148,12 @@ export function checkLeadRateLimit({ ip, now }: { ip: string; now: number }): bo
   return true;
 }
 
-export function checkDuplicateLead(submission: LeadSubmission, now: number): boolean {
+type Delivery = "sent" | "email";
+const pending = new Map<string, Promise<Delivery>>();
+
+export async function deliverLeadOnce(
+  submission: LeadSubmission, now: number, deliver: () => Promise<Delivery>,
+): Promise<Delivery | "duplicate"> {
   const state = getLeadState();
   for (const [key, timestamp] of state.submissionsByFingerprint.entries()) {
     if (now - timestamp > DUPLICATE_WINDOW_MS) {
@@ -159,10 +164,18 @@ export function checkDuplicateLead(submission: LeadSubmission, now: number): boo
   const normalizedPhone = normalizePhone(submission.phone);
   const fingerprint = `${normalizedPhone}:${submission.service}:${submission.page_url}`;
   const previous = state.submissionsByFingerprint.get(fingerprint);
-  if (previous && now - previous < DUPLICATE_WINDOW_MS) {
-    return false;
-  }
+  if (previous !== undefined && now - previous < DUPLICATE_WINDOW_MS) return "duplicate";
 
-  state.submissionsByFingerprint.set(fingerprint, now);
-  return true;
+  // Concurrent retries share the outcome. A failed handoff never starts the duplicate window.
+  const active = pending.get(fingerprint);
+  if (active) return active;
+  const attempt = deliver();
+  pending.set(fingerprint, attempt);
+  try {
+    const result = await attempt;
+    state.submissionsByFingerprint.set(fingerprint, Date.now());
+    return result;
+  } finally {
+    pending.delete(fingerprint);
+  }
 }

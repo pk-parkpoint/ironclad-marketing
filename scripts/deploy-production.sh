@@ -59,7 +59,8 @@ elif [[ ! -f "$ENV_FILE" ]]; then
 fi
 
 log "Preparing production env file"
-python3 - "$TMP_ENV_FILE" "$PROJECT_ID" "$SERVICE_NAME" "$REGION" "$ENV_FILE" "$GENERATED_DOTENV_PATH" <<'PY'
+FORM_BINDING="$(python3 - "$TMP_ENV_FILE" "$PROJECT_ID" "$SERVICE_NAME" "$REGION" "$ENV_FILE" "$GENERATED_DOTENV_PATH" <<'PY'
+import hashlib
 import json
 import os
 import subprocess
@@ -71,7 +72,6 @@ tmp_path, project_id, service_name, region, env_file, dotenv_path = sys.argv[1:]
 required_keys = [
     "BOOKING_NOTIFY_EMAILS",
     "BOOKING_WEBHOOK_URL",
-    "CONDUIT_FORM_SECRET",
     "IRONCLAD_CONDUIT_API_BASE_URL",
     "IRONCLAD_PUBLIC_BOOKING_TOKEN",
     "LEAD_WEBHOOK_URL",
@@ -105,9 +105,13 @@ describe = subprocess.run(
 )
 payload = json.loads(describe.stdout or "{}")
 env_vars = {}
+form_ref = {}
 for item in payload.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", []):
     name = item.get("name")
     value = item.get("value")
+    if name == "CONDUIT_FORM_SECRET":
+        form_ref = item.get("valueFrom", {}).get("secretKeyRef", {})
+        continue
     if name and value is not None:
         env_vars[name] = value
 
@@ -126,11 +130,21 @@ if source_env.exists():
         value = value.strip()
         if value[:1] == value[-1:] and value[:1] in {"'", '"'}:
             value = value[1:-1]
+        if key == "CONDUIT_FORM_SECRET":
+            raise SystemExit("Remove CONDUIT_FORM_SECRET from the build environment file")
         env_vars[key] = value
 
 for key, value in os.environ.items():
     if key.startswith(("BIGQUERY_", "BOOKING_", "CONDUIT_", "IRONCLAD_", "LEAD_", "NEXT_PUBLIC_", "WEEKLY_ANALYTICS_")):
         env_vars[key] = value
+
+env_vars.pop("CONDUIT_FORM_SECRET", None)
+binding = os.environ.get("FORM_SECRET_REF") or f"{form_ref.get('name', '')}:{form_ref.get('key', '')}"
+name, _, version = binding.partition(":")
+scope = b'["ironclad-plumbing","web_form","form_secret"]'
+if name != "lead-channel-" + hashlib.sha256(scope).hexdigest() or not version.isdecimal():
+    raise SystemExit("Pin FORM_SECRET_REF to the Ironclad web form Secret Manager name:version")
+print(binding)
 
 missing = [key for key in required_keys if not env_vars.get(key)]
 if missing:
@@ -150,11 +164,14 @@ with open(tmp_path, "w", encoding="utf-8") as handle:
 if dotenv_path:
     with open(dotenv_path, "w", encoding="utf-8") as handle:
         for key in sorted(env_vars):
+            if not key.startswith("NEXT_PUBLIC_"):
+                continue
             escaped = env_vars[key].replace("\\", "\\\\").replace('"', '\\"')
             handle.write(f'{key}="{escaped}"\n')
 
 print(f"prepared {len(env_vars)} env vars", file=sys.stderr)
 PY
+)"
 
 if [[ "${IRONCLAD_DEPLOY_DRY_RUN:-0}" == "1" ]]; then
   log "Dry run complete"
@@ -177,6 +194,7 @@ gcloud run deploy "$SERVICE_NAME" \
   --max-instances=20 \
   --cpu-boost \
   --quiet \
+  --update-secrets="CONDUIT_FORM_SECRET=$FORM_BINDING" \
   --env-vars-file="$TMP_ENV_FILE"
 
 log "Repairing HTTP proxy target"

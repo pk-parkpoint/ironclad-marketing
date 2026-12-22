@@ -1,11 +1,14 @@
 import { NextResponse } from "next/server";
 import {
-  checkDuplicateLead,
+  deliverLeadOnce,
   checkLeadRateLimit,
   classifyLeadRoute,
   evaluateSpamScore,
   validateLeadPayload,
 } from "@/lib/leads";
+
+import { conduitWebhookHeaders } from "@/lib/conduit-webhook-headers";
+import { queueContactEmail } from "@/lib/contact-email";
 
 const WEBHOOK_TIMEOUT_MS = 8 * 1000;
 const SPAM_BLOCK_THRESHOLD = 25;
@@ -21,7 +24,7 @@ function getClientIp(request: Request): string {
 async function postLeadWebhook(payload: unknown) {
   const webhookUrl = process.env.LEAD_WEBHOOK_URL?.trim();
   if (!webhookUrl || webhookUrl.includes("example.com")) {
-    return "skipped";
+    throw new Error("lead_webhook_missing");
   }
 
   const abortController = new AbortController();
@@ -29,14 +32,15 @@ async function postLeadWebhook(payload: unknown) {
   try {
     const response = await fetch(webhookUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: conduitWebhookHeaders(),
+      redirect: "error",
       body: JSON.stringify(payload),
       signal: abortController.signal,
     });
     if (!response.ok) {
       throw new Error(`lead_webhook_failed:${response.status}`);
     }
-    return "sent";
+    return "sent" as const;
   } finally {
     clearTimeout(timeout);
   }
@@ -61,10 +65,6 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "spam_rejected", spamScore }, { status: 400 });
   }
 
-  if (!checkDuplicateLead(submission, now)) {
-    return NextResponse.json({ error: "duplicate_submission" }, { status: 429 });
-  }
-
   const routeBucket = classifyLeadRoute(submission);
   const leadRecord = {
     ...submission,
@@ -74,23 +74,25 @@ export async function POST(request: Request) {
     ip,
   };
 
-  let webhookStatus: "sent" | "skipped";
   try {
-    webhookStatus = await postLeadWebhook({
-      eventType: "lead_submitted",
-      lead: leadRecord,
+    const delivery = await deliverLeadOnce(submission, now, async () => {
+      try {
+        return await postLeadWebhook({ eventType: "lead_submitted", lead: leadRecord });
+      } catch {
+        console.warn("[contact] webhook unavailable, queueing office email");
+        await queueContactEmail(submission, routeBucket);
+        return "email" as const;
+      }
     });
+    if (delivery === "duplicate") {
+      return NextResponse.json({ error: "duplicate_submission" }, { status: 429 });
+    }
+    return NextResponse.json(
+      { status: "accepted", routeBucket, spamScore, webhookStatus: delivery },
+      { status: 201 },
+    );
   } catch {
+    console.error("[contact] webhook and office email queue failed");
     return NextResponse.json({ error: "lead_delivery_failed" }, { status: 502 });
   }
-
-  return NextResponse.json(
-    {
-      status: "accepted",
-      routeBucket,
-      spamScore,
-      webhookStatus,
-    },
-    { status: 201 },
-  );
 }
